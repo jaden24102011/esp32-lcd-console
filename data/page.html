@@ -1,0 +1,1437 @@
+<!DOCTYPE html>
+<!--
+  ESP32 控制台（后台网页）—— 放在 TF 卡的 /sd/page.html，电极 GET / 时返回它
+
+  三个标签页：RGB 灯 / 屏幕（文字•表情•图案•图片）/ 电脑（WOL 开机、关机、触摸调试）
+  所有请求走 http://<板子地址>/api/*，页面本身可用本地文件打开。
+
+  本次整理改动：
+    1 删掉未使用的 canvasToRGB565()（真正的贴图走 sendCanvas() 的分条逐行转换）
+    2 Screen 默认值 128x64 → 240x320（板子实际分辨率；连上后仍以 /api/status 为准）
+    3 api() 的重试只对 GET 生效 —— 原本 POST 失败也会重试，
+      “关机/重启电脑” 这类动作有可能被发两次
+    4 文本框 maxlength 600 → 6000，与固件的 TXT_MAX 对齐（原来想粘长文直接被截断）；
+      计数器初值 512 也是错的，一并改成 6000
+    5 删掉 sendText() 里重复的一行注释
+-->
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0d12">
+<title>ESP32 控制台</title>
+<style>
+:root{
+  --bg:#0b0d12; --card:#151922; --card2:#1b2030; --line:#252b3a;
+  --txt:#e8ecf4; --sub:#8b95ad; --pri:#4f8cff; --pri2:#a855f7;
+  --ok:#22c55e; --warn:#f59e0b; --err:#ef4444;
+  --glow1:#1d2a4d; --glow2:#3a1d4d; --input:#0e1119;
+  --r:16px;
+}
+[data-theme="light"]{
+  --bg:#f4f6fb; --card:#ffffff; --card2:#f0f3fa; --line:#e2e7f0;
+  --txt:#1a1f2e; --sub:#6b7590; --pri:#3b7dff; --pri2:#8b46e8;
+  --glow1:#dce7ff; --glow2:#f0dcff; --input:#f7f9fd;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+html,body{margin:0;padding:0;}
+body{
+  background:
+	radial-gradient(900px 500px at 15% -10%, var(--glow1) 0%, transparent 60%),
+	radial-gradient(700px 400px at 95% 0%, var(--glow2) 0%, transparent 55%),
+	var(--bg);
+  color:var(--txt);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
+  min-height:100vh; padding-bottom:40px;
+  -webkit-font-smoothing:antialiased;
+  transition:background .35s, color .35s;
+}
+.wrap{max-width:920px;margin:0 auto;padding:0 16px;}
+
+/* ===== 顶栏 ===== */
+.topbar{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:18px 0 14px;position:sticky;top:0;z-index:50;
+  background:linear-gradient(180deg,var(--bg) 60%,transparent);
+  backdrop-filter:blur(12px);
+}
+.brand{display:flex;align-items:center;gap:10px;font-size:18px;font-weight:700;letter-spacing:.3px;}
+.brand .logo{
+  width:30px;height:30px;border-radius:9px;
+  background:linear-gradient(135deg,var(--pri),var(--pri2));
+  display:grid;place-items:center;font-size:16px;
+  box-shadow:0 4px 14px rgba(79,140,255,.35);
+}
+.dot{width:9px;height:9px;border-radius:50%;background:#444;transition:.3s;flex:0 0 auto;}
+.dot.on{background:var(--ok);box-shadow:0 0 10px var(--ok);}
+.dot.off{background:var(--err);box-shadow:0 0 10px var(--err);}
+.dot.busy{background:var(--warn);box-shadow:0 0 10px var(--warn);animation:pulse 1s infinite;}
+@keyframes pulse{50%{opacity:.35;}}
+.host-tag{
+  font-size:12px;color:var(--sub);font-weight:500;
+  background:var(--card);border:1px solid var(--line);
+  padding:3px 9px;border-radius:20px;margin-left:4px;
+  max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.top-actions{display:flex;gap:8px;}
+.icon-btn{
+  background:var(--card);border:1px solid var(--line);color:var(--txt);
+  width:38px;height:38px;border-radius:12px;font-size:17px;cursor:pointer;
+  display:grid;place-items:center;transition:.2s;
+}
+.icon-btn:hover{background:var(--card2);}
+.icon-btn:active{transform:scale(.93);}
+.icon-btn:disabled{opacity:.5;cursor:not-allowed;}
+
+/* ===== Tab ===== */
+.tabs{
+  display:flex;gap:6px;background:var(--card);border:1px solid var(--line);
+  padding:5px;border-radius:14px;margin-bottom:16px;
+}
+.tab{
+  flex:1;padding:10px 6px;border:0;background:transparent;color:var(--sub);
+  font-size:14px;font-weight:600;border-radius:10px;cursor:pointer;
+  transition:.22s;font-family:inherit;
+}
+.tab.active{
+  background:linear-gradient(135deg,var(--pri),#6f6bff);
+  color:#fff;box-shadow:0 4px 16px rgba(79,140,255,.35);
+}
+
+/* ===== 卡片 ===== */
+.panel{display:none;animation:fade .25s ease;}
+.panel.active{display:block;}
+@keyframes fade{from{opacity:0;transform:translateY(6px);}to{opacity:1;transform:none;}}
+
+.card{
+  background:var(--card);
+  border:1px solid var(--line);border-radius:var(--r);
+  padding:16px;margin-bottom:12px;
+}
+.card-title{
+  font-size:13px;font-weight:700;color:var(--sub);letter-spacing:.6px;
+  text-transform:uppercase;margin-bottom:12px;display:flex;
+  justify-content:space-between;align-items:center;
+}
+.card-title .val{color:var(--pri);font-size:13px;font-weight:700;letter-spacing:0;}
+
+/* ===== 颜色 ===== */
+.color-row{display:flex;gap:14px;align-items:center;flex-wrap:wrap;}
+input[type=color]{
+  width:56px;height:56px;padding:0;border:2px solid var(--line);
+  border-radius:14px;background:transparent;cursor:pointer;flex:0 0 auto;
+}
+input[type=color]::-webkit-color-swatch-wrapper{padding:4px;}
+input[type=color]::-webkit-color-swatch{border:0;border-radius:10px;}
+.swatches{display:flex;gap:8px;flex-wrap:wrap;flex:1;}
+.sw{
+  width:30px;height:30px;border-radius:9px;cursor:pointer;
+  border:2px solid rgba(128,128,128,.25);transition:.18s;
+}
+.sw:hover{transform:scale(1.12);}
+.sw:active{transform:scale(.94);}
+
+/* ===== 滑块 ===== */
+input[type=range]{
+  -webkit-appearance:none;appearance:none;width:100%;height:6px;
+  background:var(--card2);border-radius:6px;outline:none;cursor:pointer;
+}
+input[type=range]::-webkit-slider-thumb{
+  -webkit-appearance:none;width:22px;height:22px;border-radius:50%;
+  background:linear-gradient(135deg,var(--pri),var(--pri2));
+  border:3px solid var(--bg);box-shadow:0 2px 10px rgba(79,140,255,.5);cursor:pointer;
+}
+input[type=range]::-moz-range-thumb{
+  width:20px;height:20px;border-radius:50%;border:3px solid var(--bg);
+  background:linear-gradient(135deg,var(--pri),var(--pri2));cursor:pointer;
+}
+
+/* ===== chips ===== */
+.chips{display:flex;gap:8px;flex-wrap:wrap;}
+.chip{
+  padding:9px 15px;border-radius:11px;border:1px solid var(--line);
+  background:var(--card2);color:var(--sub);font-size:13.5px;font-weight:600;
+  cursor:pointer;transition:.2s;font-family:inherit;
+}
+.chip:hover{border-color:var(--pri);color:var(--txt);}
+.chip.active{
+  background:linear-gradient(135deg,rgba(79,140,255,.22),rgba(168,85,247,.22));
+  border-color:var(--pri);color:var(--txt);
+}
+
+/* 历史 / 短语 chip */
+.chip.history{
+  background:transparent;border-style:dashed;font-weight:500;
+  max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+
+/* ===== 按钮 ===== */
+.btn{
+  padding:12px 18px;border-radius:12px;border:1px solid var(--line);
+  background:var(--card2);color:var(--txt);font-size:14.5px;font-weight:600;
+  cursor:pointer;transition:.2s;font-family:inherit;
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;
+}
+.btn:hover{background:var(--card);border-color:var(--pri);}
+.btn:active{transform:scale(.97);}
+.btn:disabled{opacity:.5;cursor:not-allowed;transform:none;}
+.btn.primary{
+  background:linear-gradient(135deg,var(--pri),#6f6bff);border:0;color:#fff;
+  box-shadow:0 6px 20px rgba(79,140,255,.35);
+}
+.btn.ok{background:linear-gradient(135deg,#16a34a,#22c55e);border:0;color:#fff;
+  box-shadow:0 6px 20px rgba(34,197,94,.28);}
+.btn.warn{background:linear-gradient(135deg,#d97706,#f59e0b);border:0;color:#fff;
+  box-shadow:0 6px 20px rgba(245,158,11,.25);}
+.btn.danger{background:linear-gradient(135deg,#dc2626,#ef4444);border:0;color:#fff;
+  box-shadow:0 6px 20px rgba(239,68,68,.25);}
+.btn.big{width:100%;padding:15px;font-size:16px;}
+.btn-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;}
+
+/* spinner */
+.spin{
+  width:14px;height:14px;border-radius:50%;
+  border:2px solid rgba(255,255,255,.35);
+  border-top-color:#fff;display:inline-block;
+  animation:rot .7s linear infinite;
+}
+@keyframes rot{to{transform:rotate(360deg);}}
+
+/* ===== 表单 ===== */
+label{font-size:13px;color:var(--sub);font-weight:600;display:block;margin-bottom:6px;}
+input[type=text],input[type=password],input[type=number],textarea,select{
+  width:100%;padding:12px 13px;border-radius:12px;
+  background:var(--input);border:1px solid var(--line);color:var(--txt);
+  font-size:14.5px;font-family:inherit;outline:none;transition:.2s;
+}
+input[type=text]:focus,input[type=number]:focus,textarea:focus,select:focus{
+  border-color:var(--pri);box-shadow:0 0 0 3px rgba(79,140,255,.15);
+}
+input.invalid{border-color:var(--err);box-shadow:0 0 0 3px rgba(239,68,68,.15);}
+textarea{resize:vertical;min-height:96px;line-height:1.6;}
+select{cursor:pointer;-webkit-appearance:none;appearance:none;
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238b95ad' stroke-width='3'><path d='M6 9l6 6 6-6'/></svg>");
+  background-repeat:no-repeat;background-position:right 13px center;padding-right:36px;}
+.field{margin-bottom:14px;}
+.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap;}
+.row>*{flex:1;min-width:0;}
+.row .fixed{flex:0 0 auto;min-width:auto;}
+.hint{font-size:12px;color:var(--sub);line-height:1.6;margin-top:8px;}
+.counter{font-size:11.5px;color:var(--sub);text-align:right;margin-top:4px;}
+.counter.over{color:var(--err);font-weight:700;}
+
+/* 开关 */
+.switch{display:flex;align-items:center;gap:10px;cursor:pointer;user-select:none;}
+.switch input{display:none;}
+.switch .track{
+  width:46px;height:27px;border-radius:14px;background:var(--card2);
+  position:relative;transition:.25s;flex:0 0 auto;border:1px solid var(--line);
+}
+.switch .track::after{
+  content:'';position:absolute;top:2px;left:2px;width:21px;height:21px;
+  border-radius:50%;background:#fff;transition:.25s;
+  box-shadow:0 2px 6px rgba(0,0,0,.35);
+}
+.switch input:checked + .track{background:linear-gradient(135deg,var(--pri),var(--pri2));border-color:transparent;}
+.switch input:checked + .track::after{transform:translateX(19px);}
+.switch span{font-size:14px;color:var(--txt);font-weight:600;}
+
+/* ===== Emoji ===== */
+.emoji-grid{
+  display:grid;grid-template-columns:repeat(auto-fill,minmax(46px,1fr));
+  gap:6px;max-height:270px;overflow-y:auto;padding:4px;
+  background:var(--input);border-radius:12px;border:1px solid var(--line);
+}
+.emoji-grid::-webkit-scrollbar{width:6px;}
+.emoji-grid::-webkit-scrollbar-thumb{background:var(--line);border-radius:3px;}
+.emoji-btn{
+  aspect-ratio:1;border:0;background:transparent;border-radius:10px;
+  font-size:24px;cursor:pointer;transition:.15s;line-height:1;
+  display:grid;place-items:center;
+}
+.emoji-btn:hover{background:var(--card2);transform:scale(1.15);}
+.emoji-btn:active{transform:scale(.9);}
+
+/* ===== 图案 ===== */
+.pattern-grid{
+  display:grid;grid-template-columns:repeat(auto-fill,minmax(74px,1fr));gap:8px;
+}
+.pattern-btn{
+  background:var(--input);border:1px solid var(--line);border-radius:12px;
+  padding:8px 4px 6px;cursor:pointer;transition:.2s;
+  display:flex;flex-direction:column;align-items:center;gap:4px;
+  font-family:inherit;
+}
+.pattern-btn canvas{
+  width:44px;height:44px;image-rendering:pixelated;border-radius:8px;
+  background:#000;
+}
+.pattern-btn span{font-size:11px;color:var(--sub);font-weight:600;}
+.pattern-btn:hover{border-color:var(--pri);background:var(--card2);}
+.pattern-btn:active{transform:scale(.95);}
+
+/* ===== 模态框 ===== */
+.modal{
+  position:fixed;inset:0;background:rgba(4,6,10,.72);backdrop-filter:blur(6px);
+  display:none;align-items:center;justify-content:center;z-index:200;padding:20px;
+}
+.modal.show{display:flex;animation:fade .2s;}
+.modal-box{
+  background:var(--card);border:1px solid var(--line);border-radius:20px;
+  padding:22px;width:100%;max-width:420px;max-height:88vh;overflow-y:auto;
+  box-shadow:0 24px 60px rgba(0,0,0,.5);
+}
+.modal-box h2{margin:0 0 4px;font-size:19px;}
+.modal-box .sub{color:var(--sub);font-size:13px;margin-bottom:20px;line-height:1.6;}
+
+/* ===== Toast ===== */
+.toast{
+  position:fixed;left:50%;bottom:34px;transform:translate(-50%,20px);
+  background:var(--card);border:1px solid var(--line);color:var(--txt);
+  padding:12px 20px;border-radius:13px;font-size:14px;font-weight:600;
+  box-shadow:0 12px 34px rgba(0,0,0,.4);opacity:0;transition:.28s;
+  z-index:999;pointer-events:none;max-width:88vw;text-align:center;
+}
+.toast.show{opacity:1;transform:translate(-50%,0);}
+.toast.ok{border-color:rgba(34,197,94,.6);}
+.toast.err{border-color:rgba(239,68,68,.6);}
+
+.divider{height:1px;background:var(--line);margin:14px 0;}
+
+/* 键盘提示 */
+kbd{
+  font-family:ui-monospace,Menlo,Consolas,monospace;
+  background:var(--card2);border:1px solid var(--line);border-radius:6px;
+  padding:1px 6px;font-size:11.5px;color:var(--sub);
+}
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <div class="topbar">
+	<div class="brand">
+	  <div class="logo">⚡</div>
+	  <span>ESP32</span>
+	  <span class="dot off" id="statusDot"></span>
+	  <span class="host-tag" id="hostTag">未配置</span>
+	</div>
+	<div class="top-actions">
+	  <button class="icon-btn" id="btnReset" title="重启设备">↻</button>
+	  <button class="icon-btn" id="btnTheme" title="切换主题">☀</button>
+	  <button class="icon-btn" id="btnSettings" title="设置">⚙</button>
+	</div>
+  </div>
+
+  <div class="tabs">
+	<button class="tab active" data-tab="rgb">RGB 灯</button>
+	<button class="tab" data-tab="screen">屏幕</button>
+	<button class="tab" data-tab="pc">电脑</button>
+  </div>
+
+  <!-- ================= RGB ================= -->
+  <section class="panel active" id="panel-rgb">
+	<div class="card">
+	  <div class="card-title">颜色</div>
+	  <div class="color-row">
+		<input type="color" id="rgbColor" value="#ff3060">
+		<div class="swatches" id="swatches"></div>
+	  </div>
+	</div>
+
+	<div class="card">
+	  <div class="card-title">亮度 <span class="val" id="brightVal">80%</span></div>
+	  <input type="range" id="rgbBright" min="0" max="100" value="80">
+	</div>
+
+	<div class="card">
+	  <div class="card-title">灯效模式</div>
+	  <div class="chips" id="rgbModes">
+		<button class="chip" data-mode="static">静态</button>
+		<button class="chip" data-mode="breath">呼吸</button>
+		<button class="chip" data-mode="rainbow">彩虹</button>
+		<button class="chip" data-mode="blink">闪烁</button>
+		<button class="chip active" data-mode="off">关闭</button>
+	  </div>
+	</div>
+
+	<button class="btn primary big" id="btnRgbApply">应用到设备</button>
+  </section>
+
+  <!-- ================= 屏幕 ================= -->
+  <section class="panel" id="panel-screen">
+	<div class="card" style="padding:10px;">
+	  <div class="chips" id="screenTabs">
+		<button class="chip active" data-st="text">📝 文字</button>
+		<button class="chip" data-st="emoji">😀 表情</button>
+		<button class="chip" data-st="pattern">❤️ 图案</button>
+		<button class="chip" data-st="image">🖼 图片</button>
+	  </div>
+	</div>
+
+	<!-- 文字 -->
+	<div class="card" id="st-text">
+	  <div class="card-title">
+		<span>发送文字</span>
+		<span class="val" id="txtCount">0 / 6000</span>
+	  </div>
+	  <textarea id="txtContent" maxlength="6000" placeholder="输入要显示的文字，支持大段内容自动分页…"></textarea>
+	  <div class="counter" id="txtCounter">0 / 6000</div>
+
+	  <div class="divider"></div>
+	  <div class="row" style="margin-bottom:14px;">
+		<div class="fixed" style="width:60px;">
+		  <label>颜色</label>
+		  <input type="color" id="txtColor" value="#ffffff" style="width:100%;height:42px;border-radius:11px;">
+		</div>
+		<div>
+		  <label>字号</label>
+		  <select id="txtSize">
+			<option value="1">小</option>
+			<option value="2" selected>中</option>
+			<option value="3">大</option>
+		  </select>
+		</div>
+	  </div>
+	  <div class="row" style="margin-bottom:14px;">
+		<label class="switch fixed" style="flex:0 0 auto;">
+		  <input type="checkbox" id="txtScroll" checked>
+		  <span class="track"></span><span>滚动</span>
+		</label>
+		<div>
+		  <label>速度</label>
+		  <input type="range" id="txtSpeed" min="1" max="10" value="5">
+		</div>
+	  </div>
+	  <button class="btn primary big" id="btnSendText">发送到屏幕</button>
+	  <div style="margin-top:10px;display:flex;gap:8px;">
+		<input type="text" id="loadPath" value="/sd/novel.txt" style="flex:1;" placeholder="TF 卡上的 txt 路径，如 /sd/jianai.txt">
+		<button class="btn" id="btnLoadSd">📂 从 TF 卡加载</button>
+	  </div>
+
+	  <!-- 发送历史 -->
+	  <div class="divider"></div>
+	  <div class="card-title" style="margin-bottom:8px;">
+		<span>历史记录</span>
+		<button class="chip" id="btnClearHistory" style="padding:4px 10px;font-size:12px;">清空</button>
+	  </div>
+	  <div class="chips" id="txtHistory"></div>
+
+	  <!-- 翻页控制 -->
+	  <div class="divider"></div>
+	  <div class="card-title" style="margin-bottom:8px;">翻页控制</div>
+	  <div class="row" style="margin-bottom:10px;">
+		<button class="btn" id="btnPrevPage" style="flex:1;">◀ 上一页</button>
+		<button class="btn" id="btnNextPage" style="flex:1;">下一页 ▶</button>
+	  </div>
+	  <div class="row">
+		<input type="number" id="pageInput" min="1" value="1" style="width:80px;text-align:center;flex:0 0 auto;">
+		<button class="btn primary" id="btnGotoPage" style="flex:1;">跳转</button>
+		<span style="color:var(--sub);font-size:13px;white-space:nowrap;flex:0 0 auto;" id="pageInfo">1 / 1</span>
+	  </div>
+	</div>
+
+	<!-- 表情 -->
+	<div class="card" id="st-emoji" style="display:none;">
+	  <div class="card-title">表情包</div>
+	  <div class="emoji-grid" id="emojiGrid"></div>
+	  <div class="divider"></div>
+	  <div class="row">
+		<input type="text" id="emojiCustom" placeholder="输入任意 emoji" maxlength="6" style="flex:1;">
+		<button class="btn primary fixed" id="btnSendEmoji" style="width:auto;">发送</button>
+	  </div>
+	</div>
+
+	<!-- 图案 -->
+	<div class="card" id="st-pattern" style="display:none;">
+	  <div class="card-title">图案</div>
+	  <div class="pattern-grid" id="patternGrid"></div>
+	  <div class="divider"></div>
+	  <div class="row">
+		<div class="fixed" style="width:60px;">
+		  <label>颜色</label>
+		  <input type="color" id="patColor" value="#ff3060" style="width:100%;height:42px;border-radius:11px;">
+		</div>
+		<button class="btn danger fixed" id="btnClearScreen" style="width:auto;">清屏</button>
+	  </div>
+	</div>
+
+	<!-- 图片 -->
+	<div class="card" id="st-image" style="display:none;">
+	  <div class="card-title">上传图片</div>
+	  <input type="file" id="fileImage" accept="image/*"
+		style="width:100%;padding:14px;background:var(--input);border:1px dashed var(--line);
+			   border-radius:12px;color:var(--sub);font-size:13px;cursor:pointer;">
+	  <div class="hint">图片会自动缩放并居中显示，支持 PNG / JPG / GIF（取首帧）。</div>
+	  <div class="divider"></div>
+	  <button class="btn danger" id="btnClearScreen2">清屏</button>
+	</div>
+  </section>
+
+  <!-- ================= 电脑 ================= -->
+  <section class="panel" id="panel-pc">
+	<div class="card">
+	  <div class="card-title">电脑信息</div>
+	  <div class="field">
+		<label>MAC 地址（用于网络唤醒）</label>
+		<input type="text" id="pcMac" placeholder="AA:BB:CC:DD:EE:FF">
+	  </div>
+	  <div class="field">
+		<label>电脑 IP 地址</label>
+		<input type="text" id="pcIp" placeholder="192.168.1.50">
+	  </div>
+	  <div class="field">
+		<label>广播地址</label>
+		<input type="text" id="pcBc" value="192.168.1.255">
+	  </div>
+	  <div class="field" style="margin-bottom:0;">
+		<label>关机服务端口</label>
+		<input type="text" id="pcPort" value="8765">
+	  </div>
+	  <div class="hint">MAC / IP 会自动保存到本地浏览器。</div>
+	</div>
+
+	<div class="card">
+	  <div class="card-title">电源控制</div>
+	  <div class="btn-grid">
+		<button class="btn ok" id="btnWake">⚡ 唤醒开机</button>
+		<button class="btn warn" id="btnShutdown">⏻ 关机</button>
+		<button class="btn" id="btnReboot">🔄 重启</button>
+		<button class="btn" id="btnLock">🔒 锁定</button>
+	  </div>
+	  <div style="margin-top:10px;">
+		<button class="btn danger big" id="btnCancelShutdown">✖ 取消关机</button>
+	  </div>
+	</div>
+
+	<div class="card">
+	  <div class="card-title">触摸调试</div>
+	  <div class="field" style="margin-bottom:0;">
+		<div style="display:flex;gap:16px;flex-wrap:wrap;font-size:13px;">
+		  <span>PENIRQ：<b id="dbgPenirq">-</b></span>
+		  <span>X：<b id="dbgX">-</b></span>
+		  <span>Y：<b id="dbgY">-</b></span>
+		  <span>判定按下：<b id="dbgPress">-</b></span>
+		</div>
+		<canvas id="dbgChart" width="640" height="88" style="width:100%;height:88px;margin-top:8px;background:var(--input);border-radius:10px;"></canvas>
+		<div class="hint">每 0.2 秒采一次样：蓝线 = X（中值 2047），橙线 = Y。<br>翻页：<b>单击左边=上一页，单击右边=下一页；长按左边=后退5页，长按右边=前进5页</b>。</div>
+	  </div>
+	</div>
+  </section>
+</div>
+
+<!-- ===== 设置弹窗 ===== -->
+<div class="modal" id="settingsModal">
+  <div class="modal-box">
+	<h2>设备设置</h2>
+	<div class="sub">填写 ESP32 在局域网中的地址</div>
+	<div class="field">
+	  <label>ESP32 地址</label>
+	  <input type="text" id="setHost" placeholder="192.168.1.100 或 esp32.local">
+	</div>
+	<div class="hint" style="margin-bottom:18px;">
+	  在 ESP32 串口监视器里可以看到 IP。<br>
+	  网页需用 <b>http://</b> 或本地文件方式打开（https 会拦截 http 请求）。
+	</div>
+	<div class="row">
+	  <button class="btn" id="btnCancelSet">取消</button>
+	  <button class="btn primary" id="btnSaveSet">保存并连接</button>
+	</div>
+
+	<div class="divider"></div>
+	<div class="card-title" style="margin-bottom:8px;">设备维护</div>
+	<button class="btn warn big" id="btnReset2">↻ 重启 ESP32</button>
+	<div class="hint">重启会断开几秒钟，网页会自动重连。</div>
+
+	<div class="divider"></div>
+	<div class="hint">
+	  <b>快捷键：</b><br>
+	  <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> 切换标签 ·
+	  <kbd>←</kbd><kbd>→</kbd> 翻页 ·
+	  <kbd>Ctrl</kbd>+<kbd>Enter</kbd> 发送文字
+	</div>
+  </div>
+</div>
+
+<script>
+/* =========================================================
+   基础
+   ========================================================= */
+const $  = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+
+const cfg = {
+  host : localStorage.getItem('esp_host') || (location.hostname ? (location.hostname + (location.port ? ':' + location.port : '')) : ''),
+  pcMac: localStorage.getItem('pc_mac')  || '',
+  pcIp : localStorage.getItem('pc_ip')   || '',
+  pcBc : localStorage.getItem('pc_bc')   || '192.168.1.255',
+  pcPort:localStorage.getItem('pc_port') || '8765',
+};
+
+/* 先给个和板子一致的默认值；连上之后会用 /api/status 返回的 w/h 覆盖 */
+const Screen = { w: 240, h: 320 };
+
+/* ---------- Toast ---------- */
+let toastTimer;
+function toast(msg, type = '') {
+  let el = document.querySelector('.toast');
+  if (!el) { el = document.createElement('div'); el.className = 'toast'; document.body.appendChild(el); }
+  el.className = 'toast ' + type;
+  el.textContent = msg;
+  requestAnimationFrame(() => el.classList.add('show'));
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
+}
+
+/* ---------- 带 loading 的按钮 ---------- */
+async function withLoading(btn, fn) {
+  if (!btn || btn.disabled) return;
+  const orig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spin"></span>' + orig;
+  try { await fn(); }
+  finally {
+	btn.disabled = false;
+	btn.innerHTML = orig;
+  }
+}
+
+/* ---------- API ---------- */
+async function api(path, body, method = 'POST', retries = 1) {
+  if (!cfg.host) throw new Error('请先配置 ESP32 地址');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 9000);
+  try {
+	const res = await fetch(`http://${cfg.host}${path}`, {
+	  method,
+	  headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+	  body: method === 'GET' ? undefined : JSON.stringify(body || {}),
+	  signal: ctrl.signal,
+	});
+	if (!res.ok) throw new Error('HTTP ' + res.status);
+	return await res.json().catch(() => ({}));
+  } catch (e) {
+	/* 只对 GET 重试：POST 重试可能把“关机/重启电脑”这类动作重复执行 */
+	if (retries > 0 && method === 'GET' && e.name !== 'AbortError') {
+	  await new Promise(r => setTimeout(r, 500));
+	  return api(path, body, method, retries - 1);
+	}
+	throw e;
+  } finally {
+	clearTimeout(timer);
+  }
+}
+
+/* ---------- 状态 ---------- */
+function setStatus(state) { // 'on' | 'off' | 'busy'
+  $('#statusDot').className = 'dot ' + state;
+}
+function refreshHostTag() {
+  $('#hostTag').textContent = cfg.host || '未配置';
+}
+
+let pollTimer = null;
+async function checkConnection() {
+  if (!cfg.host) { setStatus('off'); return false; }
+  try {
+	const r = await api('/api/status', null, 'GET', 0);
+	if (r.w && r.h) { Screen.w = r.w; Screen.h = r.h; }
+	if (typeof r.currentPage === 'number' && typeof r.totalPages === 'number') {
+	  updatePageInfo(r.currentPage + 1, r.totalPages);
+	}
+	setStatus('on');
+	return true;
+  } catch (e) {
+	setStatus('off');
+	return false;
+  }
+}
+
+/* =========================================================
+   主题
+   ========================================================= */
+const THEME_KEY = 'ui_theme';
+function applyTheme(t) {
+  document.documentElement.setAttribute('data-theme', t);
+  $('#btnTheme').textContent = t === 'light' ? '🌙' : '☀';
+  localStorage.setItem(THEME_KEY, t);
+}
+function initTheme() {
+  const saved = localStorage.getItem(THEME_KEY);
+  if (saved) applyTheme(saved);
+  else applyTheme(window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+}
+$('#btnTheme').addEventListener('click', () => {
+  const cur = document.documentElement.getAttribute('data-theme');
+  applyTheme(cur === 'light' ? 'dark' : 'light');
+});
+
+/* =========================================================
+   图像处理
+   ========================================================= */
+function newCanvas(w = Screen.w, h = Screen.h, bg = '#000') {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, w, h);
+  return c;
+}
+function bytesToBase64(bytes) {
+  let bin = '';
+  const CH = 0x8000;
+  for (let i = 0; i < bytes.length; i += CH) {
+	bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+  }
+  return btoa(bin);
+}
+async function sendCanvas(canvas) {
+  /* ★ 板子内存有限，整帧 240x320 的 base64 一次发不下：
+     切成 16 行一条分开发，板子逐条贴屏（见固件 /api/image） */
+  const w = canvas.width, h = canvas.height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const BAND = 16;
+  for (let y0 = 0; y0 < h; y0 += BAND) {
+    const bh = Math.min(BAND, h - y0);
+    const img = ctx.getImageData(0, y0, w, bh).data;
+    const out = new Uint8Array(w * bh * 2);
+    for (let i = 0, j = 0; i < w * bh; i++) {
+      const r = img[i * 4], g = img[i * 4 + 1], b = img[i * 4 + 2], a = img[i * 4 + 3];
+      const c = (a < 128) ? 0 : ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+      out[j++] = (c >> 8) & 0xFF;
+      out[j++] = c & 0xFF;
+    }
+    await api('/api/image', { w, h, y0, bh, data: bytesToBase64(out) });
+  }
+}
+
+/* =========================================================
+   图案
+   ========================================================= */
+function heartPath(ctx, cx, cy, s) {
+  ctx.beginPath();
+  for (let t = 0; t <= Math.PI * 2 + 0.05; t += 0.05) {
+	const x = 16 * Math.pow(Math.sin(t), 3);
+	const y = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
+	const px = cx + x * s, py = cy - y * s;
+	t === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+  }
+  ctx.closePath(); ctx.fill();
+}
+
+const DRAW = {
+  heart(ctx, w, h, c) { ctx.fillStyle = c; heartPath(ctx, w/2, h/2 + h*0.04, Math.min(w,h)/36); },
+  heartDouble(ctx, w, h, c) {
+	ctx.fillStyle = c;
+	heartPath(ctx, w*0.32, h*0.5, Math.min(w,h)/52);
+	heartPath(ctx, w*0.70, h*0.5, Math.min(w,h)/62);
+  },
+  star(ctx, w, h, c) {
+	ctx.fillStyle = c;
+	const cx = w/2, cy = h/2, R = Math.min(w,h)*0.46, r = R*0.42;
+	ctx.beginPath();
+	for (let i = 0; i < 10; i++) {
+	  const a = -Math.PI/2 + i*Math.PI/5;
+	  const rad = i % 2 === 0 ? R : r;
+	  const x = cx + Math.cos(a)*rad, y = cy + Math.sin(a)*rad;
+	  i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+	}
+	ctx.closePath(); ctx.fill();
+  },
+  sparkle(ctx, w, h, c) {
+	ctx.fillStyle = c;
+	const cx = w/2, cy = h/2, R = Math.min(w,h)*0.48;
+	ctx.beginPath();
+	for (let i = 0; i < 8; i++) {
+	  const a = i*Math.PI/4;
+	  const rad = i % 2 === 0 ? R : R*0.22;
+	  const x = cx + Math.cos(a)*rad, y = cy + Math.sin(a)*rad;
+	  i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+	}
+	ctx.closePath(); ctx.fill();
+  },
+  smile(ctx, w, h, c) {
+	const cx = w/2, cy = h/2, R = Math.min(w,h)*0.46;
+	ctx.fillStyle = c;
+	ctx.beginPath(); ctx.arc(cx, cy, R, 0, 7); ctx.fill();
+	ctx.fillStyle = '#000';
+	const er = Math.max(1.5, R*0.13);
+	ctx.beginPath(); ctx.arc(cx - R*0.34, cy - R*0.30, er, 0, 7); ctx.fill();
+	ctx.beginPath(); ctx.arc(cx + R*0.34, cy - R*0.30, er, 0, 7); ctx.fill();
+	ctx.strokeStyle = '#000'; ctx.lineWidth = Math.max(2, R*0.13); ctx.lineCap = 'round';
+	ctx.beginPath(); ctx.arc(cx, cy + R*0.08, R*0.55, 0.18*Math.PI, 0.82*Math.PI); ctx.stroke();
+  },
+  sad(ctx, w, h, c) {
+	const cx = w/2, cy = h/2, R = Math.min(w,h)*0.46;
+	ctx.fillStyle = c;
+	ctx.beginPath(); ctx.arc(cx, cy, R, 0, 7); ctx.fill();
+	ctx.fillStyle = '#000';
+	const er = Math.max(1.5, R*0.13);
+	ctx.beginPath(); ctx.arc(cx - R*0.34, cy - R*0.28, er, 0, 7); ctx.fill();
+	ctx.beginPath(); ctx.arc(cx + R*0.34, cy - R*0.28, er, 0, 7); ctx.fill();
+	ctx.strokeStyle = '#000'; ctx.lineWidth = Math.max(2, R*0.13); ctx.lineCap = 'round';
+	ctx.beginPath(); ctx.arc(cx, cy + R*0.75, R*0.5, 1.18*Math.PI, 1.82*Math.PI); ctx.stroke();
+	ctx.fillStyle = c;
+	ctx.beginPath(); ctx.ellipse(cx - R*0.34, cy + R*0.15, R*0.10, R*0.18, 0, 0, 7); ctx.fill();
+  },
+  fire(ctx, w, h, c) {
+	const cx = w/2, cy = h*0.72, R = Math.min(w,h)*0.46;
+	ctx.fillStyle = c;
+	ctx.beginPath();
+	ctx.moveTo(cx, cy - R*2.0);
+	ctx.bezierCurveTo(cx + R*1.35, cy - R*0.95, cx + R*0.95, cy + R*0.55, cx, cy + R*0.55);
+	ctx.bezierCurveTo(cx - R*0.95, cy + R*0.55, cx - R*1.35, cy - R*0.95, cx, cy - R*2.0);
+	ctx.fill();
+	ctx.globalCompositeOperation = 'destination-out';
+	ctx.beginPath(); ctx.ellipse(cx, cy + R*0.05, R*0.42, R*0.68, 0, 0, 7); ctx.fill();
+	ctx.globalCompositeOperation = 'source-over';
+	ctx.fillStyle = c;
+	ctx.beginPath(); ctx.ellipse(cx, cy + R*0.15, R*0.24, R*0.45, 0, 0, 7); ctx.fill();
+  },
+  bolt(ctx, w, h, c) {
+	ctx.fillStyle = c;
+	const cx = w/2, cy = h/2, S = Math.min(w,h)*0.5;
+	ctx.beginPath();
+	ctx.moveTo(cx + S*0.28, cy - S*1.0);
+	ctx.lineTo(cx - S*0.62, cy + S*0.10);
+	ctx.lineTo(cx - S*0.05, cy + S*0.10);
+	ctx.lineTo(cx - S*0.28, cy + S*1.0);
+	ctx.lineTo(cx + S*0.62, cy - S*0.18);
+	ctx.lineTo(cx + S*0.05, cy - S*0.18);
+	ctx.closePath(); ctx.fill();
+  },
+  note(ctx, w, h, c) {
+	ctx.fillStyle = c;
+	const S = Math.min(w,h);
+	ctx.beginPath(); ctx.ellipse(w*0.33, h*0.68, S*0.17, S*0.13, -0.35, 0, 7); ctx.fill();
+	ctx.beginPath(); ctx.ellipse(w*0.70, h*0.58, S*0.17, S*0.13, -0.35, 0, 7); ctx.fill();
+	ctx.fillRect(w*0.44, h*0.16, S*0.085, h*0.52);
+	ctx.fillRect(w*0.81, h*0.06, S*0.085, h*0.52);
+	ctx.beginPath();
+	ctx.moveTo(w*0.44, h*0.16);
+	ctx.lineTo(w*0.895, h*0.06);
+	ctx.lineTo(w*0.895, h*0.20);
+	ctx.lineTo(w*0.44, h*0.30);
+	ctx.closePath(); ctx.fill();
+  },
+  check(ctx, w, h, c) {
+	ctx.strokeStyle = c; ctx.lineWidth = Math.min(w,h)*0.15;
+	ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+	ctx.beginPath();
+	ctx.moveTo(w*0.18, h*0.52);
+	ctx.lineTo(w*0.42, h*0.76);
+	ctx.lineTo(w*0.84, h*0.24);
+	ctx.stroke();
+  },
+  cross(ctx, w, h, c) {
+	ctx.strokeStyle = c; ctx.lineWidth = Math.min(w,h)*0.16; ctx.lineCap = 'round';
+	ctx.beginPath();
+	ctx.moveTo(w*0.24, h*0.24); ctx.lineTo(w*0.76, h*0.76);
+	ctx.moveTo(w*0.76, h*0.24); ctx.lineTo(w*0.24, h*0.76);
+	ctx.stroke();
+  },
+  arrow(ctx, w, h, c) {
+	ctx.fillStyle = c;
+	const S = Math.min(w,h);
+	ctx.beginPath();
+	ctx.moveTo(w*0.90, h*0.5);
+	ctx.lineTo(w*0.55, h*0.5 - S*0.32);
+	ctx.lineTo(w*0.55, h*0.5 - S*0.12);
+	ctx.lineTo(w*0.10, h*0.5 - S*0.12);
+	ctx.lineTo(w*0.10, h*0.5 + S*0.12);
+	ctx.lineTo(w*0.55, h*0.5 + S*0.12);
+	ctx.lineTo(w*0.55, h*0.5 + S*0.32);
+	ctx.closePath(); ctx.fill();
+  },
+  moon(ctx, w, h, c) {
+	const R = Math.min(w,h)*0.46;
+	ctx.fillStyle = c;
+	ctx.beginPath(); ctx.arc(w/2, h/2, R, 0, 7); ctx.fill();
+	ctx.globalCompositeOperation = 'destination-out';
+	ctx.beginPath(); ctx.arc(w/2 + R*0.48, h/2 - R*0.34, R*0.94, 0, 7); ctx.fill();
+	ctx.globalCompositeOperation = 'source-over';
+  },
+  skull(ctx, w, h, c) {
+	const cx = w/2, cy = h*0.46, S = Math.min(w,h);
+	ctx.fillStyle = c;
+	ctx.beginPath(); ctx.ellipse(cx, cy, S*0.36, S*0.40, 0, 0, 7); ctx.fill();
+	ctx.fillRect(cx - S*0.20, cy + S*0.24, S*0.40, S*0.20);
+	ctx.fillStyle = '#000';
+	ctx.beginPath(); ctx.ellipse(cx - S*0.15, cy - S*0.04, S*0.10, S*0.12, 0, 0, 7); ctx.fill();
+	ctx.beginPath(); ctx.ellipse(cx + S*0.15, cy - S*0.04, S*0.10, S*0.12, 0, 0, 7); ctx.fill();
+	ctx.beginPath();
+	ctx.moveTo(cx, cy + S*0.10);
+	ctx.lineTo(cx - S*0.07, cy + S*0.22);
+	ctx.lineTo(cx + S*0.07, cy + S*0.22);
+	ctx.closePath(); ctx.fill();
+  },
+};
+
+const PATTERNS = [
+  { id:'heart', name:'爱心' }, { id:'heartDouble', name:'双心' },
+  { id:'star', name:'星星' }, { id:'sparkle', name:'闪光' },
+  { id:'smile', name:'笑脸' }, { id:'sad', name:'哭脸' },
+  { id:'fire', name:'火焰' }, { id:'bolt', name:'闪电' },
+  { id:'note', name:'音符' }, { id:'check', name:'对勾' },
+  { id:'cross', name:'叉号' }, { id:'arrow', name:'箭头' },
+  { id:'moon', name:'月亮' }, { id:'skull', name:'骷髅' },
+];
+
+/* =========================================================
+   Tab
+   ========================================================= */
+function switchTab(name) {
+  $$('.tab').forEach(x => x.classList.toggle('active', x.dataset.tab === name));
+  $$('.panel').forEach(x => x.classList.remove('active'));
+  $('#panel-' + name).classList.add('active');
+}
+$$('.tab').forEach(t => t.addEventListener('click', () => switchTab(t.dataset.tab)));
+
+$$('#screenTabs .chip').forEach(c => c.addEventListener('click', () => {
+  $$('#screenTabs .chip').forEach(x => x.classList.remove('active'));
+  c.classList.add('active');
+  ['text', 'emoji', 'pattern', 'image'].forEach(k => {
+	$('#st-' + k).style.display = (k === c.dataset.st) ? '' : 'none';
+  });
+}));
+
+/* =========================================================
+   RGB
+   ========================================================= */
+const PRESET_COLORS = [
+  '#ff0000','#ff7f00','#ffd400','#22c55e','#00d0ff',
+  '#4f8cff','#a855f7','#ff2d95','#ffffff','#ff6b35',
+];
+let rgbMode = 'off';
+let rgbSendTimer = null;
+
+(function buildSwatches() {
+  const box = $('#swatches');
+  PRESET_COLORS.forEach(col => {
+	const d = document.createElement('div');
+	d.className = 'sw';
+	d.style.background = col;
+	d.addEventListener('click', () => { $('#rgbColor').value = col; sendRgb(); });
+	box.appendChild(d);
+  });
+})();
+
+function hexToRgb(hex) {
+  const v = parseInt(hex.slice(1), 16);
+  return { r:(v>>16)&255, g:(v>>8)&255, b:v&255 };
+}
+async function sendRgb() {
+  const { r, g, b } = hexToRgb($('#rgbColor').value);
+  const bright = +$('#rgbBright').value;
+  try {
+	await api('/api/rgb', { r, g, b, bright, mode: rgbMode });
+	setStatus('on');
+  } catch (e) {
+	setStatus('off');
+	toast('RGB 发送失败：' + e.message, 'err');
+  }
+}
+function debounceRgb() {
+  clearTimeout(rgbSendTimer);
+  rgbSendTimer = setTimeout(sendRgb, 180);
+}
+$('#rgbColor').addEventListener('input', debounceRgb);
+$('#rgbBright').addEventListener('input', () => {
+  $('#brightVal').textContent = $('#rgbBright').value + '%';
+  debounceRgb();
+});
+$$('#rgbModes .chip').forEach(c => c.addEventListener('click', () => {
+  $$('#rgbModes .chip').forEach(x => x.classList.remove('active'));
+  c.classList.add('active');
+  rgbMode = c.dataset.mode;
+  sendRgb();
+}));
+$('#btnRgbApply').addEventListener('click', e =>
+  withLoading(e.currentTarget, async () => {
+	await sendRgb();
+	toast('已应用到设备', 'ok');
+  })
+);
+
+/* =========================================================
+   文字 + 历史
+   ========================================================= */
+const TXT_MAX = 6000;
+const HIST_KEY = 'txt_history';
+
+function getHistory() {
+  try { return JSON.parse(localStorage.getItem(HIST_KEY) || '[]'); }
+  catch { return []; }
+}
+function saveHistory(list) {
+  localStorage.setItem(HIST_KEY, JSON.stringify(list.slice(0, 8)));
+}
+function addHistory(text) {
+  const t = text.trim();
+  if (!t) return;
+  const list = getHistory().filter(x => x !== t);
+  list.unshift(t);
+  saveHistory(list);
+  renderHistory();
+}
+function renderHistory() {
+  const box = $('#txtHistory');
+  const list = getHistory();
+  box.innerHTML = '';
+  if (!list.length) {
+	const s = document.createElement('span');
+	s.style.cssText = 'font-size:12.5px;color:var(--sub);';
+	s.textContent = '暂无记录';
+	box.appendChild(s);
+	return;
+  }
+  list.forEach(t => {
+	const b = document.createElement('button');
+	b.className = 'chip history';
+	b.textContent = t.length > 18 ? t.slice(0, 18) + '…' : t;
+	b.title = t;
+	b.addEventListener('click', () => {
+	  $('#txtContent').value = t;
+	  updateTxtCounter();
+	  sendText();
+	});
+	box.appendChild(b);
+  });
+}
+$('#btnClearHistory').addEventListener('click', () => {
+  localStorage.removeItem(HIST_KEY);
+  renderHistory();
+  toast('历史已清空', 'ok');
+});
+
+function updateTxtCounter() {
+  const n = $('#txtContent').value.length;
+  const c = $('#txtCounter');
+  c.textContent = n + ' / ' + TXT_MAX;
+  c.classList.toggle('over', n > TXT_MAX);
+  $('#txtCount').textContent = n + ' / ' + TXT_MAX;
+}
+$('#txtContent').addEventListener('input', updateTxtCounter);
+
+async function sendText() {
+  const text = $('#txtContent').value.trim();
+  if (!text) { toast('请输入文字', 'err'); return; }
+  /* 写多少发多少：超过 5000 字自动分块，逐块追加到板子的 TF 卡 */
+  const CH = 5000;
+  const chars = Array.from(text);
+  for (let i = 0; i < chars.length; i += CH) {
+	await api('/api/text', {
+	  text: chars.slice(i, i + CH).join(''),
+	  color: $('#txtColor').value,
+	  size: +$('#txtSize').value,
+	  scroll: $('#txtScroll').checked,
+	  speed: +$('#txtSpeed').value,
+	  append: i > 0 ? 1 : 0,
+	});
+  }
+  addHistory(text);
+  toast('文字已发送', 'ok');
+  setTimeout(checkConnection, 400);
+}
+$('#btnSendText').addEventListener('click', e =>
+  withLoading(e.currentTarget, () => sendText().catch(err => toast('发送失败：' + err.message, 'err')))
+);
+
+/* =========================================================
+   翻页
+   ========================================================= */
+function updatePageInfo(cur, total) {
+  const info = $('#pageInfo');
+  if (info) info.textContent = cur + ' / ' + total;
+  const input = $('#pageInput');
+  if (input) { input.max = total; input.value = cur; }
+}
+async function prevPage() {
+  await api('/api/page/prev', {});
+  toast('已切换到上一页', 'ok');
+  setTimeout(checkConnection, 300);
+}
+async function nextPage() {
+  await api('/api/page/next', {});
+  toast('已切换到下一页', 'ok');
+  setTimeout(checkConnection, 300);
+}
+async function gotoPage() {
+  const p = parseInt($('#pageInput').value, 10);
+  if (isNaN(p) || p < 1) { toast('请输入有效页码', 'err'); return; }
+  await api('/api/page/goto', { page: p - 1 });
+  toast('已跳转到第 ' + p + ' 页', 'ok');
+  setTimeout(checkConnection, 300);
+}
+$('#btnPrevPage').addEventListener('click', e =>
+  withLoading(e.currentTarget, () => prevPage().catch(err => toast('翻页失败：' + err.message, 'err')))
+);
+$('#btnNextPage').addEventListener('click', e =>
+  withLoading(e.currentTarget, () => nextPage().catch(err => toast('翻页失败：' + err.message, 'err')))
+);
+$('#btnGotoPage').addEventListener('click', e =>
+  withLoading(e.currentTarget, () => gotoPage().catch(err => toast('跳转失败：' + err.message, 'err')))
+);
+
+/* =========================================================
+   表情
+   ========================================================= */
+const EMOJIS = [
+  '😀','😃','😄','😁','😆','😅','😂','🤣','😊','😇','🙂','😉','😍','🥰','😘','😜',
+  '🤪','🤔','🤨','😐','😴','😭','😡','🥳','😎','🤯','🥺','😱','🤖','👻','💀','👽',
+  '🐱','🐶','🐼','🦊','🐸','🐵','🦄','🐧','🦋','🐢','❤️','🧡','💛','💚','💙','💜',
+  '🖤','🤍','💖','💔','✨','⭐','🌟','🔥','💧','⚡','❄️','🌈','☀️','🌙','🍀','🌸',
+  '🎵','🎉','🎁','🚀','👍','👎','👏','🙏','✌️','🤙','👊','💪','🍕','🍔','☕','🎮',
+];
+
+function newScreenCanvas() { return newCanvas(Screen.w, Screen.h); }
+
+function renderEmojiToCanvas(emoji) {
+  const c = newScreenCanvas();
+  const ctx = c.getContext('2d');
+  const size = Math.floor(Screen.h * 0.86);
+  ctx.font = `${size}px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji","EmojiOne Color",sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(emoji, Screen.w / 2, Screen.h / 2 + Screen.h * 0.03);
+  return c;
+}
+async function sendEmoji(emoji) {
+  await sendCanvas(renderEmojiToCanvas(emoji));
+  toast('已发送 ' + emoji, 'ok');
+}
+(function buildEmojiGrid() {
+  const grid = $('#emojiGrid');
+  EMOJIS.forEach(e => {
+	const b = document.createElement('button');
+	b.className = 'emoji-btn';
+	b.textContent = e;
+	b.addEventListener('click', () => sendEmoji(e).catch(err => toast('失败：' + err.message, 'err')));
+	grid.appendChild(b);
+  });
+})();
+$('#btnSendEmoji').addEventListener('click', e =>
+  withLoading(e.currentTarget, async () => {
+	const v = $('#emojiCustom').value.trim();
+	if (!v) { toast('请输入内容', 'err'); return; }
+	await sendEmoji(v);
+  })
+);
+
+/* =========================================================
+   图案
+   ========================================================= */
+(function buildPatternGrid() {
+  const grid = $('#patternGrid');
+  PATTERNS.forEach(p => {
+	const btn = document.createElement('button');
+	btn.className = 'pattern-btn';
+	const c = document.createElement('canvas');
+	c.width = 56; c.height = 56;
+	const ctx = c.getContext('2d');
+	ctx.fillStyle = '#000';
+	ctx.fillRect(0, 0, 56, 56);
+	DRAW[p.id](ctx, 56, 56, '#ff3060');
+	const label = document.createElement('span');
+	label.textContent = p.name;
+	btn.appendChild(c);
+	btn.appendChild(label);
+	btn.addEventListener('click', async () => {
+	  const color = $('#patColor').value;
+	  const cv = newScreenCanvas();
+	  DRAW[p.id](cv.getContext('2d'), Screen.w, Screen.h, color);
+	  try {
+		await sendCanvas(cv);
+		toast('已发送「' + p.name + '」', 'ok');
+	  } catch (e) { toast('失败：' + e.message, 'err'); }
+	});
+	grid.appendChild(btn);
+  });
+})();
+
+async function clearScreen() {
+  await api('/api/clear', {});
+  toast('屏幕已清空', 'ok');
+}
+$('#btnClearScreen').addEventListener('click', e =>
+  withLoading(e.currentTarget, () => clearScreen().catch(err => toast('失败：' + err.message, 'err')))
+);
+$('#btnClearScreen2').addEventListener('click', e =>
+  withLoading(e.currentTarget, () => clearScreen().catch(err => toast('失败：' + err.message, 'err')))
+);
+
+/* =========================================================
+   图片
+   ========================================================= */
+$('#fileImage').addEventListener('change', e => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  if (file.size > 4 * 1024 * 1024) { toast('图片太大（>4MB）', 'err'); e.target.value = ''; return; }
+  const reader = new FileReader();
+  reader.onload = ev => {
+	const img = new Image();
+	img.onload = async () => {
+	  try {
+		const c = newScreenCanvas();
+		const ctx = c.getContext('2d');
+		const scale = Math.min(Screen.w / img.width, Screen.h / img.height);
+		const dw = img.width * scale, dh = img.height * scale;
+		ctx.drawImage(img, (Screen.w - dw) / 2, (Screen.h - dh) / 2, dw, dh);
+		await sendCanvas(c);
+		toast('图片已发送', 'ok');
+	  } catch (err) { toast('失败：' + err.message, 'err'); }
+	};
+	img.onerror = () => toast('图片解析失败', 'err');
+	img.src = ev.target.result;
+  };
+  reader.readAsDataURL(file);
+  e.target.value = '';
+});
+
+/* =========================================================
+   电脑
+   ========================================================= */
+const MAC_RE = /^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$/;
+const IP_RE  = /^(\d{1,3}\.){3}\d{1,3}$/;
+
+function validateField(sel, re, msg) {
+  const el = $(sel);
+  const v = el.value.trim();
+  if (!v) { el.classList.remove('invalid'); return true; }
+  const ok = re.test(v);
+  el.classList.toggle('invalid', !ok);
+  if (!ok) toast(msg, 'err');
+  return ok;
+}
+
+function savePcCfg() {
+  cfg.pcMac  = $('#pcMac').value.trim();
+  cfg.pcIp   = $('#pcIp').value.trim();
+  cfg.pcBc   = $('#pcBc').value.trim();
+  cfg.pcPort = $('#pcPort').value.trim() || '8765';
+  ['pc_mac','pc_ip','pc_bc','pc_port'].forEach((k, i) => {
+	localStorage.setItem(k, [cfg.pcMac, cfg.pcIp, cfg.pcBc, cfg.pcPort][i]);
+  });
+}
+$('#pcMac').addEventListener('change', () => validateField('#pcMac', MAC_RE, 'MAC 格式不正确'));
+$('#pcIp').addEventListener('change', () => validateField('#pcIp', IP_RE, 'IP 格式不正确'));
+['#pcMac','#pcIp','#pcBc','#pcPort'].forEach(sel => $(sel).addEventListener('change', savePcCfg));
+
+function loadPcCfg() {
+  $('#pcMac').value  = cfg.pcMac;
+  $('#pcIp').value   = cfg.pcIp;
+  $('#pcBc').value   = cfg.pcBc;
+  $('#pcPort').value = cfg.pcPort;
+}
+
+async function wakePC() {
+  savePcCfg();
+  if (!cfg.pcMac) { toast('请先填写 MAC 地址', 'err'); return; }
+  if (!MAC_RE.test(cfg.pcMac)) { toast('MAC 格式不正确', 'err'); return; }
+  await api('/api/wol', { mac: cfg.pcMac, broadcast: cfg.pcBc || '255.255.255.255' });
+  toast('已发送唤醒魔术包 ⚡', 'ok');
+}
+async function pcAction(action, confirmText) {
+  savePcCfg();
+  if (!cfg.pcIp) { toast('请先填写电脑 IP', 'err'); return; }
+  if (!IP_RE.test(cfg.pcIp)) { toast('IP 格式不正确', 'err'); return; }
+  if (confirmText && !confirm(confirmText)) return;
+  await api('/api/pc', { ip: cfg.pcIp, port: +cfg.pcPort, action });
+  toast('指令已发送：' + action, 'ok');
+}
+$('#btnWake').addEventListener('click', e =>
+  withLoading(e.currentTarget, () => wakePC().catch(err => toast('失败：' + err.message, 'err')))
+);
+$('#btnShutdown').addEventListener('click', e =>
+  withLoading(e.currentTarget, () => pcAction('shutdown', '确定要关闭电脑吗？').catch(err => toast('失败：' + err.message, 'err')))
+);
+$('#btnReboot').addEventListener('click', e =>
+  withLoading(e.currentTarget, () => pcAction('reboot', '确定要重启电脑吗？').catch(err => toast('失败：' + err.message, 'err')))
+);
+$('#btnLock').addEventListener('click', e =>
+  withLoading(e.currentTarget, () => pcAction('lock').catch(err => toast('失败：' + err.message, 'err')))
+);
+$('#btnCancelShutdown').addEventListener('click', e =>
+  withLoading(e.currentTarget, () => pcAction('cancel').catch(err => toast('失败：' + err.message, 'err')))
+);
+
+/* =========================================================
+   ★ Reset / 重启设备
+   ========================================================= */
+let resetting = false;
+
+async function resetDevice(btn) {
+  if (resetting) return;
+  if (!cfg.host) { toast('请先配置 ESP32 地址', 'err'); return; }
+  if (!confirm('确定要重启 ESP32 吗？\n设备会断开几秒钟。')) return;
+
+  resetting = true;
+  setStatus('busy');
+
+  const run = async () => {
+	try {
+	  // 设备重启时请求很可能收不到完整响应，容错处理
+	  await api('/api/reset', {});
+	} catch (_) { /* 忽略，因为设备正在重启 */ }
+
+	toast('设备重启中，请稍候…');
+	// 等待 ESP32 重启
+	await new Promise(r => setTimeout(r, 5000));
+
+	// 尝试重连，最多 10 次
+	for (let i = 0; i < 10; i++) {
+	  const ok = await checkConnection();
+	  if (ok) {
+		toast('设备已重启完成 ✓', 'ok');
+		resetting = false;
+		return;
+	  }
+	  await new Promise(r => setTimeout(r, 1500));
+	}
+	toast('设备仍未响应，请检查电源', 'err');
+	setStatus('off');
+	resetting = false;
+  };
+
+  if (btn) await withLoading(btn, run);
+  else await run();
+}
+
+$('#btnReset').addEventListener('click', e => resetDevice(e.currentTarget));
+$('#btnReset2').addEventListener('click', e => resetDevice(e.currentTarget));
+
+/* =========================================================
+   设置弹窗
+   ========================================================= */
+$('#btnSettings').addEventListener('click', () => {
+  $('#setHost').value = cfg.host;
+  $('#settingsModal').classList.add('show');
+});
+$('#btnCancelSet').addEventListener('click', () => $('#settingsModal').classList.remove('show'));
+$('#settingsModal').addEventListener('click', e => {
+  if (e.target.id === 'settingsModal') e.target.classList.remove('show');
+});
+$('#btnSaveSet').addEventListener('click', async e => {
+  let h = $('#setHost').value.trim();
+  h = h.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  if (!h) { toast('请输入地址', 'err'); return; }
+  await withLoading(e.currentTarget, async () => {
+	cfg.host = h;
+	localStorage.setItem('esp_host', h);
+	refreshHostTag();
+	$('#settingsModal').classList.remove('show');
+	const ok = await checkConnection();
+	toast(ok ? '连接成功 ✓' : '连接失败，请检查地址', ok ? 'ok' : 'err');
+  });
+});
+
+/* =========================================================
+   快捷键
+   ========================================================= */
+document.addEventListener('keydown', e => {
+  const tag = (e.target.tagName || '').toLowerCase();
+  const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
+
+  // Ctrl/Cmd + Enter：发送文字
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+	if ($('#panel-screen').classList.contains('active')) {
+	  e.preventDefault();
+	  $('#btnSendText').click();
+	}
+	return;
+  }
+
+  if (typing) return;
+
+  // 数字切换标签
+  if (e.key === '1') switchTab('rgb');
+  else if (e.key === '2') switchTab('screen');
+  else if (e.key === '3') switchTab('pc');
+  // 翻页
+  else if (e.key === 'ArrowLeft') { if ($('#panel-screen').classList.contains('active')) $('#btnPrevPage').click(); }
+  else if (e.key === 'ArrowRight') { if ($('#panel-screen').classList.contains('active')) $('#btnNextPage').click(); }
+});
+
+/* =========================================================
+   启动
+   ========================================================= */
+(async function init() {
+  initTheme();
+  refreshHostTag();
+  loadPcCfg();
+  renderHistory();
+  updateTxtCounter();
+
+  if (!cfg.host) {
+	setTimeout(() => {
+	  $('#settingsModal').classList.add('show');
+	  toast('请先配置 ESP32 地址');
+	}, 500);
+  } else {
+	const ok = await checkConnection();
+	if (!ok) toast('无法连接 ESP32，请检查地址');
+  }
+
+  // 轮询（有 reset 时暂停）
+  pollTimer = setInterval(() => {
+	if (!resetting) checkConnection();
+  }, 15000);
+})();
+
+/* ============ 触摸调试：0.2 秒轮询 /api/touch，画 X/Y 实时曲线 ============ */
+(function touchDebug(){
+  const c = $('#dbgChart');
+  if (!c) { return; }
+  const ctx = c.getContext('2d');
+  const N = c.width / 2;
+  const xs = new Array(N).fill(2047), ys = new Array(N).fill(0);
+  function paint(){
+    ctx.fillStyle = '#0e1119';
+    ctx.fillRect(0, 0, c.width, c.height);
+    const line = (arr, color, max) => {
+      ctx.strokeStyle = color;
+      ctx.beginPath();
+      for (let i = 0; i < N; i++) {
+        const v = Math.max(0, Math.min(max, arr[i]));
+        const px = i * 2, py = c.height - 4 - (v / max) * (c.height - 8);
+        if (i === 0) { ctx.moveTo(px, py); } else { ctx.lineTo(px, py); }
+      }
+      ctx.stroke();
+    };
+    line(xs, '#4f8cff', 4095);
+    line(ys, '#f59e0b', 4095);
+  }
+  async function tick(){
+    let d = {};
+    try { d = await api('/api/touch', null, 'GET', 0); } catch (e) {}
+    const penirq = d.penirq;
+    const el = $('#dbgPenirq');
+    el.textContent = (penirq === 0) ? '低（按下！）' : (penirq === 1 ? '高' : '?');
+    el.style.color = (penirq === 0) ? 'var(--ok)' : 'var(--sub)';
+    $('#dbgX').textContent = d.x;
+    $('#dbgY').textContent = d.y;
+    const pressed = (penirq === 0) || (Math.abs((d.x || 2047) - 2047) > 150) || ((d.y || 0) > 600);
+    const pe = $('#dbgPress');
+    pe.textContent = pressed ? '是' : '否';
+    pe.style.color = pressed ? 'var(--ok)' : 'var(--sub)';
+    xs.push(d.x || 2047); xs.shift();
+    ys.push(d.y || 0); ys.shift();
+    paint();
+  }
+  setInterval(tick, 200);
+  tick();
+})();
+
+
+$('#btnLoadSd').addEventListener('click', async () => {
+  const path = $('#loadPath').value.trim();
+  if (!path) { toast('请输入路径', 'err'); return; }
+  try {
+	const r = await api('/api/load', { path });
+	toast(r.ok ? ('已加载，共 ' + r.pages + ' 页') : '打不开该文件（路径对吗？）', r.ok ? 'ok' : 'err');
+  } catch (e) { toast('失败：' + e.message, 'err'); }
+});
+
+</script>
+</body>
+</html>
