@@ -1,0 +1,23 @@
+# PlatformIO 编译产物
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# 编辑器
+.vscode/
+*.code-workspace
+
+# 个人凭据：绝不入库
+src/secrets.h
+data/wifi.json
+
+# 二进制资产：字库、固件镜像体积大且可自行生成
+data/*.bin
+*.bin
+!data/wifi.example.json
+
+# 系统垃圾
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
